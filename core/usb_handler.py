@@ -149,4 +149,4 @@ class USBHandler:
                 return int(parts[1])
             except ValueError:
                 return None
-        return Nonep
+        return None
