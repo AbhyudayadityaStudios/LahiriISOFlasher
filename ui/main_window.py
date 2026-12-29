@@ -12,6 +12,8 @@ from PIL import Image
 from core.iso_handler import ISOHandler
 from core.usb_handler import USBHandler
 from core.flasher import ISOFlasher
+from core import boot_rules
+from core.boot_rules import ISO_IMAGE, RULES
 from ui.about_window import AboutWindow
 
 class MainWindow(ctk.CTk):
@@ -21,7 +23,7 @@ class MainWindow(ctk.CTk):
         # Configure window
         self.title("Lahiri ISO Flasher")
         self.geometry("800x750")
-        self.wm_iconbitmap("res/icon.ico")
+        self.wm_iconbitmap(self.get_resource_path("ui/icon.ico"))
 
         # Set monospace font for entire application
         self.default_font = ctk.CTkFont(family="Courier New", size=12)
@@ -65,7 +67,8 @@ class MainWindow(ctk.CTk):
         # Application state
         self.selected_drive = None
         self.selected_iso = None
-        self.boot_method = "ISO Image (Please Select)"  # Boot method selection
+        self.drive_bytes = 0
+        self.boot_method = ISO_IMAGE
         self.volume_name = ""
         self.partition_scheme = "MBR"
         self.file_system = "FAT32"
@@ -307,11 +310,11 @@ class MainWindow(ctk.CTk):
         boot_method_container.pack(fill="x", padx=20, pady=(0, 10))
 
         # Boot method dropdown
-        self.boot_method_var = ctk.StringVar(value="ISO Image (Please Select)")
+        self.boot_method_var = ctk.StringVar(value=self.boot_method)
         self.boot_method_dropdown = ctk.CTkComboBox(
             boot_method_container,
             variable=self.boot_method_var,
-            values=[ "Non Bootable", "ISO Image (Please Select)", "MS-DOS", "FreeDOS", "Syslinux 4.07", "Syslinux 6.04", "ReactOS", "Grub 2.12", "Grub4DOS 0.4.6a", "UEFI:NTFS"],
+            values=list(RULES),
             width=300,
             command=self.on_boot_method_changed,
             font=ctk.CTkFont(family="Courier New")
@@ -323,7 +326,11 @@ class MainWindow(ctk.CTk):
         boot_method_container.pack(fill="x", padx=20, pady=(0, 15))
 
         # ISO path display
-        self.iso_path_var = ctk.StringVar(value="ISO Image (Please Select)")
+        if self.boot_method != ISO_IMAGE:
+            shown = self.boot_method
+        else:
+            shown = os.path.basename(self.selected_iso) if self.selected_iso else ISO_IMAGE
+        self.iso_path_var = ctk.StringVar(value=shown)
         self.iso_path_label = ctk.CTkLabel(
             boot_method_container,
             textvariable=self.iso_path_var,
@@ -415,7 +422,7 @@ class MainWindow(ctk.CTk):
         self.partition_dropdown = ctk.CTkComboBox(
             left_column,
             variable=self.partition_var,
-            values=["MBR", "GPT"],
+            values=RULES[self.boot_method]["schemes"],
             width=200,
             state="disabled",
             font=ctk.CTkFont(family="Courier New", size=12)
@@ -456,7 +463,7 @@ class MainWindow(ctk.CTk):
         )
         self.target_label.pack(anchor="w", pady=(0, 5))
             
-        self.target_var = ctk.StringVar(value="BIOS or UEFI")
+        self.target_var = ctk.StringVar(value=RULES[self.boot_method]["target"])
         self.target_text = ctk.CTkLabel(
             right_column,
             textvariable=self.target_var,
@@ -476,12 +483,12 @@ class MainWindow(ctk.CTk):
         )
         self.system_label.pack(anchor="w", pady=(0, 5))
 
-        self.system_var = ctk.StringVar(value="FAT32")
+        self.system_var = ctk.StringVar(value=RULES[self.boot_method]["filesystems"][0])
         self.system_var.trace("w", self.on_config_change)
         self.system_dropdown = ctk.CTkComboBox(
             right_column,
             variable=self.system_var,
-            values=["FAT32", "NTFS", "UDF", "exFAT", "ext2", "ext3", "ext4"],
+            values=RULES[self.boot_method]["filesystems"],
             width=200,
             state="disabled",
             font=ctk.CTkFont(family="Courier New", size=12)
@@ -531,6 +538,11 @@ class MainWindow(ctk.CTk):
             state="disabled"
         )
         self.flash_btn.pack(pady=(0, 10))
+
+        # Says what is still needed while FLASH is disabled
+        self.hint_label = ctk.CTkLabel(flash_container, text="", text_color="orange",
+                                       font=ctk.CTkFont(family="Courier New", size=12))
+        self.hint_label.pack()
 
         # Progress bar and percentage container
         progress_container = ctk.CTkFrame(flash_container, fg_color="transparent")
@@ -591,7 +603,7 @@ class MainWindow(ctk.CTk):
             self.boot_method_frame.configure(fg_color=self.card_color)
             self.boot_method_title.configure(text_color=self.primary_color)
             self.iso_path_label.configure(text_color=self.text_color)
-            self.boot_method_dropdown.configure(state="normal")
+            self.boot_method_dropdown.configure(state="readonly")
             # Enable select button only if "ISO Image (Please Select)" is selected
             if self.boot_method_var.get() == "ISO Image (Please Select)":
                 self.select_btn.configure(
@@ -630,10 +642,10 @@ class MainWindow(ctk.CTk):
             self.target_label.configure(text_color=self.text_color)
             self.system_label.configure(text_color=self.text_color)
             self.volume_entry.configure(state="normal")
-            self.partition_dropdown.configure(state="normal")
+            self.partition_dropdown.configure(state="readonly")
             self.target_text.configure(text_color=self.text_color)
-            self.system_dropdown.configure(state="normal")
-            self.cluster_dropdown.configure(state="normal")
+            self.system_dropdown.configure(state="readonly")
+            self.cluster_dropdown.configure(state="readonly")
         else:
             self.config_frame.configure(fg_color=self.disabled_color)
             self.config_title.configure(text_color="gray")
@@ -652,7 +664,17 @@ class MainWindow(ctk.CTk):
             text_color=self.primary_color if self.layer_completed[3] else "gray"
         )
         
-        # Layer 4 - Enabled if Layer 3 is complete
+        # Layer 4 - Enabled only when nothing blocks flashing
+        reason = None
+        if self.layer_completed[1]:
+            reason = boot_rules.block_reason(
+                self.boot_method, self.partition_var.get(), self.system_var.get(),
+                self.volume_var.get(), self.selected_iso, self.drive_bytes)
+        self.layer_completed[3] = self.layer_completed[2] and reason is None
+        self.hint_label.configure(text=reason or "")
+        self.config_status.configure(
+            text="✅ Complete" if self.layer_completed[3] else "⚪ Incomplete",
+            text_color=self.primary_color if self.layer_completed[3] else "gray")
         if self.layer_completed[3]:
             self.flash_frame.configure(fg_color=self.card_color)
             self.flash_title.configure(text_color=self.primary_color)
@@ -683,6 +705,7 @@ class MainWindow(ctk.CTk):
         # Refresh the list of available USB drives
         drives = self.usb_handler.get_usb_drives()
         if drives:
+            self.drive_sizes = {drive['letter']: drive['bytes'] for drive in drives}
             drive_list = [f"{drive['letter']} - {drive['label']} ({drive['size']})" for drive in drives]
             self.drive_dropdown.configure(values=drive_list)
             self.drive_var.set("Select a USB drive...")
@@ -696,6 +719,7 @@ class MainWindow(ctk.CTk):
             drive_letter = selection.split(" - ")[0]
             self.selected_drive = drive_letter
             self.original_drive_letter = drive_letter  # Store original drive letter
+            self.drive_bytes = self.drive_sizes[drive_letter]
             self.layer_completed[1] = True
         else:
             self.selected_drive = None
@@ -707,46 +731,36 @@ class MainWindow(ctk.CTk):
             self.layer_completed[2] = False
             self.layer_completed[3] = False
             self.layer_completed[4] = False
-            
+
+        self.apply_boot_rules()
         self.update_layer_states()
             
     def on_boot_method_changed(self, selection):
         # Handle boot method dropdown changes
         self.boot_method = selection
+        self.selected_iso = None
+        self.iso_path_var.set(selection)
+        self.apply_boot_rules()
 
-        if selection != "ISO Image (Please Select)":
-            self.selected_iso = None
-            self.iso_path_var.set(selection)
-            self.layer_completed[2] = True
-            self.select_btn.configure(
-                state="disabled",
-                fg_color="gray",
-                text_color="white"
-            )
-            if selection == "Non Bootable":
-                self.target_var.set("BIOS or UEFI")
-            elif selection == "UEFI:NTFS":
-                self.target_var.set("UEFI (non CSM)")
-            else:
-                self.target_var.set("BIOS (or UEFI-CSM)")
-        else:
-            # ISO selection is compulsory
-            self.selected_iso = None
-            self.iso_path_var.set("ISO Image (Please Select)")
-            self.layer_completed[2] = False
-            if self.layer_completed[1]:
-                self.select_btn.configure(
-                    state="normal",
-                    fg_color=self.primary_color,
-                    text_color="black"
-                )
+        # ISO Image is complete only once a file has been chosen
+        self.layer_completed[2] = selection != ISO_IMAGE
+        self.layer_completed[3] = False
+        self.layer_completed[4] = False
 
-        # Reset subsequent layers
-        if not self.layer_completed[2]:
-            self.layer_completed[3] = False
-            self.layer_completed[4] = False
-
+        self.on_config_change()
         self.update_layer_states()
+
+    def apply_boot_rules(self):
+        # Show only the choices this boot method allows
+        rule = RULES[self.boot_method]
+        self.partition_dropdown.configure(values=rule["schemes"])
+        if self.partition_var.get() not in rule["schemes"]:
+            self.partition_var.set(rule["schemes"][0])
+        filesystems = boot_rules.filesystems_for(self.boot_method, self.drive_bytes)
+        self.system_dropdown.configure(values=filesystems)
+        if self.system_var.get() not in filesystems:
+            self.system_var.set(filesystems[0] if filesystems else "")
+        self.target_var.set(rule["target"])
 
     def select_iso(self):
         # Select ISO file
@@ -791,55 +805,33 @@ class MainWindow(ctk.CTk):
             self.layer_completed[3] = False
             self.layer_completed[4] = False
 
+        self.on_config_change()
         self.update_layer_states()
         
     def on_volume_change(self, *args):
-        # Handle volume name changes with character limit
-        current_value = self.volume_var.get()
-        
-        # Limit to 11 characters
-        if len(current_value) > 11:
-            self.volume_var.set(current_value[:11])
-            
+        # Drop characters that are not allowed, and anything past the limit
+        current = self.volume_var.get()
+        cleaned = boot_rules.clean_label(current)
+        if cleaned != current:
+            self.volume_var.set(cleaned)
         self.on_config_change()
-        
+
     def on_config_change(self, *args):
-        # Handle configuration changes
-        if not self.layer_completed[2]:
-            return
-            
-        # Check if volume name is provided
-        if self.volume_var.get().strip():
-            self.layer_completed[3] = True
-        else:
-            self.layer_completed[3] = False
-            
-        # Reset flash layer if config changes
-        if not self.layer_completed[3]:
-            self.layer_completed[4] = False
-            
-        self.update_layer_states()
-        
+        if self.layer_completed[2]:
+            self.update_layer_states()
+
     def start_flash(self):
         # Start the flashing process
         if not self.layer_completed[3]:
             return
             
-        # Validate inputs one more time
-        if not self.selected_drive:
-            messagebox.showerror("Error", "Please select a USB drive.")
-            return
-
-        if self.boot_method_var.get() == "ISO Image (Please Select)" and not self.selected_iso:
-            messagebox.showerror("Error", "Please select an ISO file.")
-            return
-
-        if not self.volume_var.get().strip():
-            messagebox.showerror("Error", "Please enter a volume name.")
+        # The drive or a file may have changed since the button was enabled
+        self.update_layer_states()
+        if not self.layer_completed[3]:
             return
 
         # Confirm action
-        iso_info = f"ISO: {os.path.basename(self.selected_iso)}\n" if self.selected_iso else "Mode: Non Bootable (Format Only)\n"
+        iso_info = f"ISO: {os.path.basename(self.selected_iso)}\n" if self.selected_iso else f"Boot method: {self.boot_method}\n"
         result = messagebox.askyesno(
             "Confirm Flash",
             f"This will erase all data on drive {self.selected_drive}.\n"
@@ -885,6 +877,7 @@ class MainWindow(ctk.CTk):
             
             # Flash the ISO
             success = self.flasher.flash_iso(
+                boot_method=self.boot_method_var.get(),
                 iso_path=self.selected_iso,
                 drive_letter=drive_letter,
                 volume_name=self.volume_var.get(),
@@ -903,7 +896,10 @@ class MainWindow(ctk.CTk):
                     text="✅ Complete",
                     text_color=self.primary_color
                 )
-                messagebox.showinfo("Success", f"ISO has been successfully flashed to USB drive {drive_letter}!")
+                note = ""
+                if RULES[self.boot_method]["bootcode"]:
+                    note = "\n\nTest that it boots before relying on it."
+                messagebox.showinfo("Success", f"USB drive {drive_letter} is ready.{note}")
             else:
                 self.status_var.set("Flash failed!")
                 self.percentage_var.set("0%")
@@ -911,7 +907,7 @@ class MainWindow(ctk.CTk):
                     text="❌ Failed",
                     text_color="red"
                 )
-                messagebox.showerror("Error", "Failed to flash ISO to USB drive.")
+                messagebox.showerror("Error", "Flashing failed.")
                 
         except Exception as e:
             self.status_var.set(f"Error: {str(e)}")
