@@ -1,7 +1,7 @@
 '''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''''
  ' Lahiri ISO Flasher: An ISO to USB Flashing Tool
  ' USB Drive handling and listing code
- ' Copyright (c) 2025, 2026 Abhyudayaditya Studios
+ ' Copyright (c) 2025-Present Abhyudayaditya Studios
  '
  ' This program is free software; you can redistribute it and/or
  ' modify it under the terms of the GNU General Public License as
@@ -17,8 +17,6 @@
  ' along with this program; if not, see <http://www.gnu.org/licenses/>.
  '
  '''
-
-''' Written by Mastered YT Aditya. '''
  
 import os
 import subprocess
@@ -71,6 +69,20 @@ class USBHandler:
                 disks.append((idx, model or f"Disk {idx}"))
         disks.sort(key=lambda x: x[0])
         return disks
+
+    def get_usb_drives(self) -> List[Dict[str, str]]:
+        # Removable drives that have a letter and readable media
+        drives = []
+        for letter in win32api.GetLogicalDriveStrings().split("\0"):
+            if not letter or win32file.GetDriveType(letter) != win32file.DRIVE_REMOVABLE:
+                continue
+            try:
+                label = win32api.GetVolumeInformation(letter)[0] or "No label"
+                total = psutil.disk_usage(letter).total
+            except Exception:
+                continue
+            drives.append({"letter": letter[0], "label": label, "size": f"{total / 1024 ** 3:.1f} GB", "bytes": total})
+        return drives
 
     def get_disk_display_list(self) -> List[str]:
         # List physical disks in a good form
@@ -137,4 +149,4 @@ class USBHandler:
                 return int(parts[1])
             except ValueError:
                 return None
-        return None
+        return Nonep
