@@ -438,12 +438,14 @@ class MainWindow(ctk.CTk):
         )
         self.cluster_label.pack(anchor="w", pady=(0, 5))
 
-        self.cluster_var = ctk.StringVar(value="4096 bytes (Default)")
+        sizes, default_size = boot_rules.cluster_choices(
+            RULES[self.boot_method]["filesystems"][0], self.drive_bytes)
+        self.cluster_var = ctk.StringVar(value=default_size)
         self.cluster_var.trace("w", self.on_config_change)
         self.cluster_dropdown = ctk.CTkComboBox(
             left_column,
             variable=self.cluster_var,
-            values=["2048 bytes", "4096 bytes (Default)", "8192 bytes", "16 kilobytes", "32 kilobytes", "64 kilobytes"],
+            values=list(sizes),
             width=200,
             state="disabled",
             font=ctk.CTkFont(family="Courier New", size=12)
@@ -484,7 +486,7 @@ class MainWindow(ctk.CTk):
         self.system_label.pack(anchor="w", pady=(0, 5))
 
         self.system_var = ctk.StringVar(value=RULES[self.boot_method]["filesystems"][0])
-        self.system_var.trace("w", self.on_config_change)
+        self.system_var.trace("w", self.on_system_changed)
         self.system_dropdown = ctk.CTkComboBox(
             right_column,
             variable=self.system_var,
@@ -750,6 +752,17 @@ class MainWindow(ctk.CTk):
         self.on_config_change()
         self.update_layer_states()
 
+    def update_cluster_sizes(self):
+        # Offer the sizes for this file system; go back to its default when it changes
+        choices, default = boot_rules.cluster_choices(self.system_var.get(), self.drive_bytes)
+        self.cluster_dropdown.configure(values=list(choices))
+        if self.cluster_var.get() not in choices:
+            self.cluster_var.set(default)
+
+    def on_system_changed(self, *args):
+        self.update_cluster_sizes()
+        self.on_config_change()
+
     def apply_boot_rules(self):
         # Show only the choices this boot method allows
         rule = RULES[self.boot_method]
@@ -760,6 +773,7 @@ class MainWindow(ctk.CTk):
         self.system_dropdown.configure(values=filesystems)
         if self.system_var.get() not in filesystems:
             self.system_var.set(filesystems[0] if filesystems else "")
+        self.update_cluster_sizes()
         self.target_var.set(rule["target"])
 
     def select_iso(self):
@@ -884,6 +898,8 @@ class MainWindow(ctk.CTk):
                 partition_scheme=self.partition_var.get(),
                 target_system=self.target_var.get(),
                 file_system=self.system_var.get(),
+                cluster_size=boot_rules.cluster_choices(
+                    self.system_var.get(), self.drive_bytes)[0].get(self.cluster_var.get()),
                 progress_callback=self.update_progress
             )
             
