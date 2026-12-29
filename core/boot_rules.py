@@ -36,6 +36,42 @@ RULES = {
 }
 
 
+# file system: (smallest, largest, default) cluster size in bytes. UDF has no choice.
+CLUSTERS = {
+    "FAT32": (8192, 65536, 16384),
+    "NTFS": (512, 65536, 4096),
+    "exFAT": (512, 32 * 1024 ** 2, 32768),
+}
+FAT32_MIN_CLUSTERS = 65525  # with fewer, the volume cannot be FAT32
+
+
+def _size_name(size):
+    if size < 16384:
+        return f"{size} Bytes"
+    if size < 1024 ** 2:
+        return f"{size // 1024} kB"
+    return f"{size // 1024 ** 2} MB"
+
+
+def cluster_choices(file_system, drive_bytes=0):
+    """Return ({label: bytes}, default label). UDF gives ({"(Default)": None}, "(Default)")."""
+    if file_system not in CLUSTERS:
+        return {"(Default)": None}, "(Default)"
+    size, largest, default = CLUSTERS[file_system]
+    sizes = []
+    while size <= largest:
+        # drive_bytes of 0 means no drive has been chosen yet
+        if file_system != "FAT32" or not drive_bytes or drive_bytes // size >= FAT32_MIN_CLUSTERS:
+            sizes.append(size)
+        size *= 2
+    if not sizes:
+        return {}, ""
+    if default not in sizes:  # small drive: use the largest that fits
+        default = sizes[-1]
+    names = {s: _size_name(s) + (" (Default)" if s == default else "") for s in sizes}
+    return {names[s]: s for s in sizes}, names[default]
+
+
 def resource(*parts):
     """Path inside res, which sits beside the .exe or in the project folder."""
     if getattr(sys, "frozen", False):
@@ -47,7 +83,7 @@ def resource(*parts):
 
 def filesystems_for(boot_method, drive_bytes):
     return [fs for fs in RULES[boot_method]["filesystems"]
-            if fs != "FAT32" or drive_bytes <= FAT32_LIMIT]
+            if fs != "FAT32" or (drive_bytes <= FAT32_LIMIT and cluster_choices(fs, drive_bytes)[0])]
 
 
 def clean_label(text):
