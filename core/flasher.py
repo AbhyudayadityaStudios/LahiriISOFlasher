@@ -1,577 +1,229 @@
 import os
 import subprocess
-import shutil
 import tempfile
 import time
-import struct
-from pathlib import Path
+
+from core import boot_rules
+from core.boot_rules import (ISO_IMAGE, NON_BOOTABLE, UEFI_NTFS, SUPER_FLOPPY,
+                             PLAIN_BOOTCODE, RULES, resource)
+
+SECTOR = 512
+BOOT_CODE_BYTES = 440  # after this come the disk signature and partition table
+FAT32_MAX_FILE = 4 * 1024 ** 3 - 1
+SWM_SIZE_MB = 3800
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class ISOFlasher:
     def __init__(self):
         self.progress_callback = None
-        self.temp_dir = None
-        
-    def flash_iso(self, iso_path, drive_letter, volume_name, partition_scheme, target_system, file_system, progress_callback=None):
-        """Flash ISO to USB drive using temporary folder extraction method or format only for non-bootable"""
+
+    def flash_iso(self, boot_method, iso_path, drive_letter, volume_name, partition_scheme,
+                  target_system, file_system, progress_callback=None):
+        """Verify, format, write boot code, copy files, then set the active flag."""
         self.progress_callback = progress_callback
-
         try:
-            # Update progress
-            self._update_progress(5, "Validating inputs...")
+            # 1. Verify inputs before anything is touched
+            self._progress(5, "Checking inputs...")
+            disk, size = self._get_disk(drive_letter)
+            reason = boot_rules.block_reason(boot_method, partition_scheme, file_system,
+                                             volume_name, iso_path, size)
+            if reason:
+                raise Exception(reason)
+            rule = RULES[boot_method]
 
-            # Check if this is a non-bootable format-only operation
-            if iso_path is None:
-                # Non-bootable mode - just format the drive
-                return self._format_only_mode(drive_letter, volume_name, partition_scheme, file_system)
-
-            # To prevent unwanted configuration
-            if partition_scheme == "MBR":
-                if target_system == "BIOS or UEFI":
-                    if file_system == "FAT32":
-                        pass
-                    else:
-                        raise Exception("Selected unwanted configuration")
-                elif target_system == "BIOS (Legacy)":
-                    pass
-                else:
-                    raise Exception("Selected unwanted configuration")
+            # 2. Format
+            self._progress(10, "Formatting the drive...")
+            if partition_scheme == SUPER_FLOPPY:
+                self._format_super_floppy(disk, drive_letter, volume_name, file_system)
             else:
-                if target_system == "UEFI":
-                    if file_system == "FAT32":
-                        pass
-                    else:
-                        raise Exception("Selected unwanted configuration")
-                else:
-                    raise Exception("Selected unwanted configuration")
+                self._format(disk, size, drive_letter, volume_name, partition_scheme,
+                             file_system, boot_method == UEFI_NTFS)
 
-            # Validate inputs
-            if not os.path.exists(iso_path):
-                raise Exception("ISO file not found")
+            # 3. Boot code
+            if boot_method == UEFI_NTFS:
+                self._progress(40, "Writing the UEFI:NTFS partition...")
+                self._write_uefi_ntfs(disk, resource("boot", rule["bootcode"]))
+            elif rule["bootcode"]:
+                self._progress(40, "Writing boot code...")
+                self._write_boot_code(disk, resource("boot", rule["bootcode"]))
+            elif boot_method == NON_BOOTABLE and partition_scheme == "MBR":
+                self._progress(40, "Writing the MBR...")
+                self._write_boot_code(disk, resource("boot", PLAIN_BOOTCODE["MBR"]))
+            elif partition_scheme == SUPER_FLOPPY and file_system == "FAT32":
+                # This file is a FAT32 boot sector; on other file systems it would destroy them
+                self._progress(40, "Writing the boot sector...")
+                self._write_boot_code(disk, resource("boot", PLAIN_BOOTCODE[SUPER_FLOPPY]),
+                                      super_floppy=True)
 
-            if not os.path.exists(f"{drive_letter}:\\"):
-                raise Exception("USB drive not found")
+            # 4. Files
+            if boot_method == ISO_IMAGE:
+                self._write_iso(iso_path, disk, drive_letter)
+            elif rule["files"]:
+                self._progress(60, "Copying boot files...")
+                self._robocopy(resource("additional", rule["files"]), f"{drive_letter}:\\")
 
-            # Get drive info before formatting
-            drive_info = self._get_drive_info(drive_letter)
-            if not drive_info:
-                raise Exception("Could not get drive information")
+            # 5. Active flag: only BIOS booting from MBR needs it
+            if partition_scheme == "MBR" and boot_method not in (NON_BOOTABLE, UEFI_NTFS):
+                self._progress(90, "Marking the partition active...")
+                self._diskpart(f"select disk {disk}\nselect partition 1\nactive")
 
-            # Update progress
-            self._update_progress(10, "Preparing USB drive...")
-
-            # Format the drive first
-            if not self._format_drive_standalone(drive_letter, volume_name, partition_scheme, file_system):
-                raise Exception("Failed to format USB drive")
-
-            # Update progress
-            self._update_progress(25, "Mounting ISO and copying files...")
-
-            # Copy all files directly from mounted ISO to USB drive using xcopy
-            if not self._copy_iso_to_usb_direct(iso_path, drive_letter):
-                raise Exception("Failed to copy files to USB drive")
-
-            # Update progress
-            self._update_progress(90, "Making drive bootable...")
-
-            # Make the drive bootable
-            if not self._make_bootable_standalone(drive_letter, target_system):
-                raise Exception("Failed to make drive bootable")
-
-            # Update progress
-            self._update_progress(95, "Finalizing...")
-
-            # Update progress
-            self._update_progress(100, "Flash completed successfully!")
-
+            self._progress(100, "Finished")
             return True
-
         except Exception as e:
-            self._update_progress(0, f"Error: {str(e)}")
-            raise e
-            
-    def _format_only_mode(self, drive_letter, volume_name, partition_scheme, file_system):
-        """Format-only mode for non-bootable USB drives"""
-        try:
-            # Update progress
-            self._update_progress(10, "Validating drive...")
+            self._progress(0, f"Error: {e}")
+            raise
 
-            if not os.path.exists(f"{drive_letter}:\\"):
-                raise Exception("USB drive not found")
-
-            # Update progress
-            self._update_progress(20, "Formatting USB drive...")
-
-            # Format the drive using diskpart
-            if not self._format_drive_standalone(drive_letter, volume_name, partition_scheme, file_system):
-                raise Exception("Failed to format USB drive")
-
-            # Update progress
-            self._update_progress(100, "Format completed successfully!")
-
-            return True
-
-        except Exception as e:
-            self._update_progress(0, f"Error: {str(e)}")
-            raise e
-
-    def _update_progress(self, progress, status):
-        """Update progress callback"""
+    def _progress(self, percent, status):
         if self.progress_callback:
-            self.progress_callback(progress, status)
-            
-    def _get_drive_info(self, drive_letter):
-        """Get drive information"""
-        try:
-            import psutil
-            drive_path = f"{drive_letter}:\\"
-            usage = psutil.disk_usage(drive_path)
-            return {
-                'total_bytes': usage.total,
-                'free_bytes': usage.free
-            }
-        except Exception:
-            return None
-            
-    def _format_drive_standalone(self, drive_letter, volume_name, partition_scheme, file_system):
-        """Format the USB drive using only Windows built-in tools"""
-        try:
-            # Create diskpart script for comprehensive formatting
-            diskpart_script = f"""
-select disk {self._get_disk_number(drive_letter)}
-clean
-convert {partition_scheme}
-create partition primary
-active
-format fs={file_system} label="{volume_name}" quick
-assign letter={drive_letter}
-exit
-"""
-            
-            # Write diskpart script to temp file
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-                f.write(diskpart_script)
-                script_path = f.name
-                
-            try:
-                # Run diskpart with elevated privileges
-                result = subprocess.run(
-                    ['diskpart', '/s', script_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                
-                if result.returncode == 0:
-                    # Wait for drive to be ready
-                    time.sleep(3)
-                    return os.path.exists(f"{drive_letter}:\\")
-                else:
-                    return False
-                    
-            finally:
-                # Clean up temp file
-                try:
-                    os.unlink(script_path)
-                except:
-                    pass
-                    
-        except Exception as e:
-            print(f"Error formatting drive: {e}")
-            return False
-            
-    def _get_disk_number(self, drive_letter):
-        """Get disk number for the drive letter"""
-        try:
-            # Use wmic to get disk number
-            cmd = f'wmic logicaldisk where "DeviceID=\\"{drive_letter}:\\"" assoc /assocclass:Win32_LogicalDiskToPartition'
-            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
-            
-            if result.returncode == 0 and result.stdout:
-                # Parse output to get disk number
-                lines = result.stdout.strip().split('\n')
-                for line in lines:
-                    if 'Disk #' in line:
-                        disk_num = line.split('Disk #')[1].split(',')[0].strip()
-                        return disk_num
-                        
-            # Fallback: assume it's disk 1 (common for USB drives)
-            return "1"
-            
-        except Exception:
-            return "1"
-            
-    def _extract_iso_to_temp(self, iso_path):
-        """Extract ISO contents to temporary folder"""
-        try:
-            # Try PowerShell mount method first
-            if self._extract_with_powershell(iso_path):
-                return True
-                
-            # Fallback to manual ISO parsing
-            return self._extract_iso_manual(iso_path)
-            
-        except Exception as e:
-            print(f"Error extracting ISO: {e}")
-            return False
-            
-    def _extract_with_powershell(self, iso_path):
-        """Extract ISO using PowerShell mount"""
-        try:
-            # Mount ISO using PowerShell
-            mount_cmd = [
-                'powershell', '-Command',
-                f'$mount = Mount-DiskImage -ImagePath "{iso_path}" -PassThru; '
-                f'$driveLetter = ($mount | Get-Volume).DriveLetter; '
-                f'Write-Output $driveLetter'
-            ]
-            
-            result = subprocess.run(mount_cmd, capture_output=True, text=True, timeout=60)
-            
-            if result.returncode == 0 and result.stdout.strip():
-                iso_drive = result.stdout.strip()
-                iso_path_src = f"{iso_drive}:\\"
-                
-                try:
-                    # Copy all files to temp directory
-                    self._copy_directory_contents(iso_path_src, self.temp_dir)
-                    return True
-                    
-                finally:
-                    # Unmount ISO
-                    unmount_cmd = [
-                        'powershell', '-Command',
-                        f'Dismount-DiskImage -ImagePath "{iso_path}"'
-                    ]
-                    subprocess.run(unmount_cmd, capture_output=True, timeout=30)
-                    
-            return False
-            
-        except Exception as e:
-            print(f"Error with PowerShell extraction: {e}")
-            return False
-            
-    def _extract_iso_manual(self, iso_path):
-        """Manual ISO extraction using Python"""
-        try:
-            with open(iso_path, 'rb') as iso_file:
-                # Read ISO 9660 structure
-                iso_file.seek(16 * 2048)  # Primary Volume Descriptor
-                pvd = iso_file.read(2048)
-                
-                if pvd[1:6] != b'CD001':
-                    raise Exception("Invalid ISO format")
-                
-                # Get root directory location
-                root_dir_lba = struct.unpack('<L', pvd[158:162])[0]
-                root_dir_size = struct.unpack('<L', pvd[166:170])[0]
-                
-                # Extract files from ISO
-                self._extract_iso_files(iso_file, root_dir_lba, root_dir_size, self.temp_dir, "")
-                
-                return True
-                
-        except Exception as e:
-            print(f"Error with manual ISO extraction: {e}")
-            return False
-            
-    def _extract_iso_files(self, iso_file, dir_lba, dir_size, output_path, current_path):
-        """Recursively extract files from ISO directory"""
-        try:
-            iso_file.seek(dir_lba * 2048)
-            dir_data = iso_file.read(dir_size)
-            
-            offset = 0
-            file_count = 0
-            
-            while offset < len(dir_data):
-                if offset + 33 > len(dir_data):
-                    break
-                    
-                record_length = dir_data[offset]
-                if record_length == 0:
-                    # Skip to next sector
-                    sector_offset = offset % 2048
-                    if sector_offset != 0:
-                        offset += 2048 - sector_offset
-                        continue
-                    else:
-                        break
-                
-                if offset + record_length > len(dir_data):
-                    break
-                
-                # Parse directory record
-                record = dir_data[offset:offset + record_length]
-                
-                # Get file location and size
-                file_lba = struct.unpack('<L', record[2:6])[0]
-                file_size = struct.unpack('<L', record[10:14])[0]
-                
-                # Get filename
-                filename_len = record[32]
-                if filename_len > 0 and offset + 33 + filename_len <= len(dir_data):
-                    filename = record[33:33 + filename_len].decode('ascii', errors='ignore')
-                    
-                    # Skip . and .. entries
-                    if filename not in ['.', '..', '\x00']:
-                        file_flags = record[25]
-                        is_directory = (file_flags & 2) != 0
-                        
-                        # Clean filename
-                        if ';' in filename:
-                            filename = filename.split(';')[0]
-                            
-                        full_path = os.path.join(output_path, current_path, filename)
-                        
-                        if is_directory:
-                            # Create directory
-                            os.makedirs(full_path, exist_ok=True)
-                            # Recursively extract directory contents
-                            if file_size > 0:
-                                self._extract_iso_files(iso_file, file_lba, file_size, output_path, 
-                                                      os.path.join(current_path, filename))
-                        else:
-                            # Extract file
-                            if file_size > 0:
-                                self._extract_file(iso_file, file_lba, file_size, full_path)
-                                file_count += 1
-                                
-                                # Update progress periodically
-                                if file_count % 10 == 0:
-                                    progress = 25 + min(40, (file_count / 100) * 40)
-                                    self._update_progress(progress, f"Extracting files... ({file_count} files)")
-                
-                offset += record_length
-                
-        except Exception as e:
-            print(f"Error extracting ISO files: {e}")
-            
-    def _extract_file(self, iso_file, file_lba, file_size, output_path):
-        """Extract a single file from ISO"""
-        try:
-            # Create directory if it doesn't exist
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            
-            # Read file data from ISO
-            iso_file.seek(file_lba * 2048)
-            
-            with open(output_path, 'wb') as output_file:
-                remaining = file_size
-                while remaining > 0:
-                    chunk_size = min(8192, remaining)
-                    chunk = iso_file.read(chunk_size)
-                    if not chunk:
-                        break
-                    output_file.write(chunk)
-                    remaining -= len(chunk)
-                    
-        except Exception as e:
-            print(f"Error extracting file {output_path}: {e}")
-            
-    def _copy_directory_contents(self, src_path, dst_path):
-        """Copy directory contents with progress updates"""
-        try:
-            # Count total files first
-            total_files = sum(1 for root, dirs, files in os.walk(src_path) for file in files)
-            copied_files = 0
-            
-            for root, dirs, files in os.walk(src_path):
-                # Create corresponding directories
-                rel_path = os.path.relpath(root, src_path)
-                if rel_path != '.':
-                    dst_dir = os.path.join(dst_path, rel_path)
-                    os.makedirs(dst_dir, exist_ok=True)
-                
-                # Copy files
-                for file in files:
-                    src_file = os.path.join(root, file)
-                    rel_file_path = os.path.relpath(src_file, src_path)
-                    dst_file = os.path.join(dst_path, rel_file_path)
-                    
-                    # Ensure destination directory exists
-                    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                    
-                    # Copy file
-                    shutil.copy2(src_file, dst_file)
-                    copied_files += 1
-                    
-                    # Update progress
-                    if total_files > 0:
-                        progress = 25 + (copied_files / total_files) * 40
-                        self._update_progress(progress, f"Extracting files... ({copied_files}/{total_files})")
-                        
-        except Exception as e:
-            print(f"Error copying directory contents: {e}")
-            raise e
-            
-    def _copy_temp_to_usb(self, drive_letter):
-        """Copy files from temporary folder to USB drive"""
-        try:
-            drive_path = f"{drive_letter}:\\"
-            
-            # Count total files first
-            total_files = sum(1 for root, dirs, files in os.walk(self.temp_dir) for file in files)
-            copied_files = 0
-            
-            for root, dirs, files in os.walk(self.temp_dir):
-                # Create corresponding directories
-                rel_path = os.path.relpath(root, self.temp_dir)
-                if rel_path != '.':
-                    dst_dir = os.path.join(drive_path, rel_path)
-                    os.makedirs(dst_dir, exist_ok=True)
-                
-                # Copy files
-                for file in files:
-                    src_file = os.path.join(root, file)
-                    rel_file_path = os.path.relpath(src_file, self.temp_dir)
-                    dst_file = os.path.join(drive_path, rel_file_path)
-                    
-                    # Ensure destination directory exists
-                    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                    
-                    # Copy file
-                    shutil.copy2(src_file, dst_file)
-                    copied_files += 1
-                    
-                    # Update progress
-                    if total_files > 0:
-                        progress = 70 + (copied_files / total_files) * 15
-                        self._update_progress(progress, f"Copying to USB... ({copied_files}/{total_files})")
-                        
-            return True
-            
-        except Exception as e:
-            print(f"Error copying to USB drive: {e}")
-            return False
-            
-    def _copy_iso_to_usb_direct(self, iso_path, drive_letter):
-        """Copy files directly from mounted ISO to USB drive using xcopy"""
-        try:
-            # Mount ISO using PowerShell
-            mount_cmd = [
-                'powershell', '-Command',
-                f'$mount = Mount-DiskImage -ImagePath "{iso_path}" -PassThru; '
-                f'$driveLetter = ($mount | Get-Volume).DriveLetter; '
-                f'Write-Output $driveLetter'
-            ]
+            self.progress_callback(percent, status)
 
-            result = subprocess.run(mount_cmd, capture_output=True, text=True, timeout=60)
+    def _run(self, args, timeout=180):
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                              creationflags=NO_WINDOW)
 
-            if result.returncode == 0 and result.stdout.strip():
-                iso_drive = result.stdout.strip()
-                iso_path_src = f"{iso_drive}:\\"
-                drive_path = f"{drive_letter}:\\"
+    def _powershell(self, command, timeout=60):
+        result = self._run(["powershell", "-NoProfile", "-Command", command], timeout)
+        if result.returncode != 0:
+            raise Exception(result.stderr.strip() or "PowerShell command failed")
+        return result.stdout.strip()
 
-                try:
-                    # Update progress
-                    self._update_progress(30, "Copying files from ISO to USB...")
+    def _get_disk(self, drive_letter):
+        """Return (disk number, size in bytes). Raise rather than guess."""
+        if len(drive_letter) != 1 or not drive_letter.isalpha():
+            raise Exception("Invalid drive letter")
+        parts = self._powershell(
+            f"Get-Partition -DriveLetter {drive_letter} -ErrorAction Stop | Get-Disk | "
+            'ForEach-Object { "$($_.Number) $($_.Size) $($_.IsBoot) $($_.IsSystem)" }').split()
+        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise Exception("Could not identify the disk; nothing was changed")
+        if parts[2:] != ["False", "False"]:
+            raise Exception("Refusing to touch a system or boot disk")
+        return int(parts[0]), int(parts[1])
 
-                    # Use xcopy to copy all files with /S (subdirectories) and /H (hidden files)
-                    xcopy_cmd = f'xcopy "{iso_path_src}*.*" "{drive_path}" /S /H /E /I /Y'
-
-                    result = subprocess.run(
-                        xcopy_cmd,
-                        shell=True,
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                    )
-
-                    # Update progress
-                    self._update_progress(70, "Files copied successfully")
-
-                    return result.returncode == 0
-
-                finally:
-                    # Unmount ISO
-                    unmount_cmd = [
-                        'powershell', '-Command',
-                        f'Dismount-DiskImage -ImagePath "{iso_path}"'
-                    ]
-                    subprocess.run(unmount_cmd, capture_output=True, timeout=30)
-
-            return False
-
-        except Exception as e:
-            print(f"Error copying ISO to USB: {e}")
-            return False
-
-    def _cleanup_temp_dir(self):
-        """Clean up temporary directory"""
-        if self.temp_dir and os.path.exists(self.temp_dir):
-            try:
-                shutil.rmtree(self.temp_dir)
-                print(f"Cleaned up temporary directory: {self.temp_dir}")
-            except Exception as e:
-                print(f"Error cleaning up temp directory: {e}")
-            finally:
-                self.temp_dir = None
-                
-    def _make_bootable_standalone(self, drive_letter, target_system):
-        """Make the USB drive bootable using only Windows tools"""
+    def _diskpart(self, commands):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            f.write(commands + "\nexit\n")
+            script = f.name
         try:
-            drive_path = f"{drive_letter}:\\"
-            
-            # Check for different boot methods
-            boot_files_found = []
-            
-            # Check for Windows boot files
-            if os.path.exists(os.path.join(drive_path, "bootmgr")):
-                boot_files_found.append("bootmgr")
-            if os.path.exists(os.path.join(drive_path, "boot")):
-                boot_files_found.append("boot_folder")
-            if os.path.exists(os.path.join(drive_path, "efi")):
-                boot_files_found.append("efi")
-            if os.path.exists(os.path.join(drive_path, "isolinux")):
-                boot_files_found.append("isolinux")
-                
-            # Make partition active using diskpart
-            self._make_partition_active(drive_letter)
-            
-            # If we have boot files, the drive should be bootable
-            if boot_files_found:
-                print(f"Boot files found: {boot_files_found}")
-                return True
+            result = self._run(["diskpart", "/s", script], timeout=600)
+            if result.returncode != 0:
+                raise Exception(f"diskpart failed: {result.stdout.strip()[-300:]}")
+        finally:
+            os.unlink(script)
+
+    def _format(self, disk, size, letter, label, scheme, file_system, add_boot_partition):
+        lines = [f"select disk {disk}", "clean", f"convert {scheme.lower()} noerr"]
+        if add_boot_partition:
+            # Leave room at the end for the 1 MB UEFI:NTFS partition
+            lines.append(f"create partition primary size={size // 1024 ** 2 - 4}")
+        else:
+            lines.append("create partition primary")
+        lines += [f'format fs={file_system.lower()} label="{label}" quick',
+                  f"assign letter={letter}"]
+        if add_boot_partition:
+            partition_type = " id=ef" if scheme == "MBR" else ""
+            lines.append(f"create partition primary size=1{partition_type}")
+        self._diskpart("\n".join(lines))
+        time.sleep(3)
+        if not os.path.exists(f"{letter}:\\"):
+            raise Exception("The drive did not come back after formatting")
+
+    def _format_super_floppy(self, disk, letter, label, file_system):
+        """Remove the partition table, then format the whole drive."""
+        self._diskpart(f"select disk {disk}\nclean\nrescan")
+        time.sleep(3)
+        result = self._run(["format.com", f"{letter}:", f"/FS:{file_system}", f"/V:{label}",
+                            "/Q", "/X", "/Y"], timeout=600)
+        if result.returncode != 0:
+            raise Exception(f"format failed: {result.stdout.strip()[-300:]}")
+        offset = self._powershell(f"(Get-Partition -DriveLetter {letter}).Offset")
+        if offset != "0":
+            raise Exception("Windows did not format the drive as a Super Floppy Disk")
+
+    def _dd(self, source, destination, *options):
+        result = self._run([resource("cygwin", "dd.exe"), f"if={source}", f"of={destination}",
+                            f"bs={SECTOR}", *options])
+        if result.returncode != 0:
+            raise Exception(f"dd failed: {result.stderr.strip()[-300:]}")
+
+    def _write_boot_code(self, disk, bootcode, super_floppy=False):
+        """Write 512 bytes to sector 0, keeping the values that describe this drive."""
+        device = rf"\\.\PHYSICALDRIVE{disk}"
+        with open(bootcode, "rb") as f:
+            # An ISO holds its boot code in the first sector; a .bin file is one sector
+            code = f.read(SECTOR if bootcode.lower().endswith(".iso") else -1)
+        if len(code) != SECTOR or code[-2:] != b"\x55\xaa":
+            raise Exception("Boot code file is not a 512 byte boot sector")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "sector.bin").replace("\\", "/")
+            self._dd(device, path, "count=1")
+            with open(path, "rb") as f:
+                sector = f.read()
+            if len(sector) != SECTOR:
+                raise Exception("Could not read the first sector")
+            with open(path, "wb") as f:
+                if super_floppy:  # keep the file system parameters (bytes 3 to 89)
+                    f.write(code[:3] + sector[3:90] + code[90:])
+                else:  # keep the disk signature and partition table
+                    f.write(code[:BOOT_CODE_BYTES] + sector[BOOT_CODE_BYTES:510] + code[510:])
+            self._dd(path, device, "count=1", "conv=notrunc")
+
+    def _write_uefi_ntfs(self, disk, image):
+        """Write the image inside the small last partition, not over the disk start."""
+        offset, length = map(int, self._powershell(
+            f"Get-Partition -DiskNumber {disk} | Sort-Object Offset | Select-Object -Last 1 | "
+            'ForEach-Object { "$($_.Offset) $($_.Size)" }').split())
+        image_size = os.path.getsize(image)
+        if offset == 0 or offset % SECTOR or not image_size <= length <= 2 * 1024 ** 2:
+            raise Exception("The UEFI:NTFS partition was not created as expected")
+        self._dd(image.replace("\\", "/"), rf"\\.\PHYSICALDRIVE{disk}",
+                 f"seek={offset // SECTOR}", "conv=notrunc")
+
+    def _robocopy(self, source, destination, *options):
+        # /A-:R stops files copied from an ISO staying read-only
+        result = self._run(["robocopy", source, destination, "/E", "/A-:R", "/R:1", "/W:1",
+                            *options], timeout=3600)
+        if result.returncode >= 8:  # 0 to 7 mean success
+            raise Exception(f"robocopy failed: {result.stdout.strip()[-300:]}")
+
+    def _has_boot_code(self, iso_path):
+        with open(iso_path, "rb") as f:
+            sector = f.read(SECTOR)
+        return (len(sector) == SECTOR and sector[510:] == b"\x55\xaa"
+                and any(sector[:BOOT_CODE_BYTES]))
+
+    def _write_iso(self, iso_path, disk, drive_letter):
+        """Mount the ISO, write its boot code if it has any, then copy its files."""
+        quoted = iso_path.replace("'", "''")
+        try:
+            self._progress(30, "Mounting the ISO...")
+            iso_drive = self._powershell(
+                f"(Mount-DiskImage -ImagePath '{quoted}' -PassThru | Get-Volume).DriveLetter")
+            if len(iso_drive) != 1:
+                raise Exception("Could not mount the ISO")
+            source, destination = f"{iso_drive}:\\", f"{drive_letter}:\\"
+
+            options = []
+            if self._has_boot_code(iso_path):
+                self._progress(40, "Writing the ISO's boot code...")
+                self._write_boot_code(disk, iso_path)
             else:
-                print("No specific boot files found, but partition is marked as active")
-                return True
-                
-        except Exception as e:
-            print(f"Error making drive bootable: {e}")
-            return True  # Don't fail the entire process for boot setup issues
-            
-    def _make_partition_active(self, drive_letter):
-        """Mark the partition as active using diskpart"""
-        try:
-            disk_num = self._get_disk_number(drive_letter)
-            
-            diskpart_script = f"""
-select disk {disk_num}
-select partition 1
-active
-exit
-"""
-            
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-                f.write(diskpart_script)
-                script_path = f.name
-                
-            try:
-                subprocess.run(
-                    ['diskpart', '/s', script_path], 
-                    capture_output=True, 
-                    timeout=60,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                return True
-            finally:
-                try:
-                    os.unlink(script_path)
-                except:
-                    pass
-                    
-        except Exception as e:
-            print(f"Error making partition active: {e}")
-            return True
+                wim = os.path.join(source, "sources", "install.wim")
+                if os.path.isfile(wim) and os.path.getsize(wim) > FAT32_MAX_FILE:
+                    self._progress(45, "Splitting install.wim (this takes a while)...")
+                    self._split_wim(wim, os.path.join(destination, "sources"))
+                    options = ["/XF", wim]
+
+            self._progress(60, "Copying files from the ISO...")
+            self._robocopy(source, destination, *options)
+        finally:
+            self._powershell(f"Dismount-DiskImage -ImagePath '{quoted}' | Out-Null")
+
+    def _split_wim(self, wim, folder):
+        os.makedirs(folder, exist_ok=True)
+        result = self._run(["dism", "/Split-Image", f"/ImageFile:{wim}",
+                            f"/SWMFile:{os.path.join(folder, 'install.swm')}",
+                            f"/FileSize:{SWM_SIZE_MB}"], timeout=3600)
+        if result.returncode != 0:
+            raise Exception(f"Splitting install.wim failed: {result.stdout.strip()[-300:]}")
