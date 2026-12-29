@@ -10,7 +10,7 @@ def build():
     
     # PyInstaller command to make Windows application 
     build_exe = [
-        "pyinstaller",
+        sys.executable, "-m", "PyInstaller",
         "--onefile",
         "--windowed",
         "--name=LahiriISOFlasher",
@@ -22,7 +22,7 @@ def build():
         "--hidden-import=psutil",
         "--hidden-import=win32api",
         "--hidden-import=win32file",
-        "--icon=res/icon.ico",
+        "--icon=ui/icon.ico",
         "--version-file=ver_info.txt",
         "main.py"
     ]
