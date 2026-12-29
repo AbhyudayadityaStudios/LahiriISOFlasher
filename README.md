@@ -38,16 +38,8 @@ An ISO to USB flashing tool
    ```cmd
    git clone https://github.com/AbhyudayadityaStudios/LahiriISOFlasher
    ```
-2. Install dependencies:
-   ```cmd
-   py -m pip install -r requirements.txt
-   ```
-3. Run the application (optional):
-   ```cmd
-   py main.py
-   ```
-4. Create an executable:
-   ```cmd
-   py build.py
-   ```
-(It is recommended to use Python 3.13.2 or later).
+2. Run `setup.bat`. It creates a virtual environment in `.venv` and installs the dependencies there.
+3. Run `run.bat` to start the application (it asks for administrator rights).
+4. Run `build.bat` to create the executable in `dist`.
+
+(Python 3.13 is required by `setup.bat`).
