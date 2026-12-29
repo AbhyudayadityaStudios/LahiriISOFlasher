@@ -19,7 +19,7 @@ class ISOFlasher:
         self.progress_callback = None
 
     def flash_iso(self, boot_method, iso_path, drive_letter, volume_name, partition_scheme,
-                  target_system, file_system, progress_callback=None):
+                  target_system, file_system, progress_callback=None, cluster_size=None):
         """Verify, format, write boot code, copy files, then set the active flag."""
         self.progress_callback = progress_callback
         try:
@@ -30,15 +30,17 @@ class ISOFlasher:
                                              volume_name, iso_path, size)
             if reason:
                 raise Exception(reason)
+            if cluster_size not in [None, *boot_rules.cluster_choices(file_system, size)[0].values()]:
+                raise Exception("That cluster size is not allowed for this file system and drive")
             rule = RULES[boot_method]
 
             # 2. Format
             self._progress(10, "Formatting the drive...")
             if partition_scheme == SUPER_FLOPPY:
-                self._format_super_floppy(disk, drive_letter, volume_name, file_system)
+                self._format_super_floppy(disk, drive_letter, volume_name, file_system, cluster_size)
             else:
                 self._format(disk, size, drive_letter, volume_name, partition_scheme,
-                             file_system, boot_method == UEFI_NTFS)
+                             file_system, boot_method == UEFI_NTFS, cluster_size)
 
             # 3. Boot code
             if boot_method == UEFI_NTFS:
@@ -112,14 +114,15 @@ class ISOFlasher:
         finally:
             os.unlink(script)
 
-    def _format(self, disk, size, letter, label, scheme, file_system, add_boot_partition):
+    def _format(self, disk, size, letter, label, scheme, file_system, add_boot_partition, cluster_size=None):
         lines = [f"select disk {disk}", "clean", f"convert {scheme.lower()} noerr"]
         if add_boot_partition:
             # Leave room at the end for the 1 MB UEFI:NTFS partition
             lines.append(f"create partition primary size={size // 1024 ** 2 - 4}")
         else:
             lines.append("create partition primary")
-        lines += [f'format fs={file_system.lower()} label="{label}" quick',
+        unit = f" unit={cluster_size}" if cluster_size else ""
+        lines += [f'format fs={file_system.lower()} label="{label}"{unit} quick',
                   f"assign letter={letter}"]
         if add_boot_partition:
             partition_type = " id=ef" if scheme == "MBR" else ""
@@ -129,12 +132,20 @@ class ISOFlasher:
         if not os.path.exists(f"{letter}:\\"):
             raise Exception("The drive did not come back after formatting")
 
-    def _format_super_floppy(self, disk, letter, label, file_system):
+    def _format_super_floppy(self, disk, letter, label, file_system, cluster_size=None):
         """Remove the partition table, then format the whole drive."""
         self._diskpart(f"select disk {disk}\nclean\nrescan")
         time.sleep(3)
+        unit = []
+        if cluster_size:  # format.com takes 16K and up with a suffix
+            if cluster_size >= 1024 ** 2:
+                unit = [f"/A:{cluster_size // 1024 ** 2}M"]
+            elif cluster_size >= 16384:
+                unit = [f"/A:{cluster_size // 1024}K"]
+            else:
+                unit = [f"/A:{cluster_size}"]
         result = self._run(["format.com", f"{letter}:", f"/FS:{file_system}", f"/V:{label}",
-                            "/Q", "/X", "/Y"], timeout=600)
+                            "/Q", "/X", "/Y", *unit], timeout=600)
         if result.returncode != 0:
             raise Exception(f"format failed: {result.stdout.strip()[-300:]}")
         offset = self._powershell(f"(Get-Partition -DriveLetter {letter}).Offset")
